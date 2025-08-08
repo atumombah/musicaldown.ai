@@ -1,0 +1,149 @@
+require('dotenv').config();
+const express = require('express');
+const cors = require('cors');
+const path = require('path');
+const fs = require('fs');
+const multer = require('multer');
+const jwt = require('./utils/jwt');
+const s3 = require('./utils/s3');
+const ai = require('./utils/ai');
+const analytics = require('./utils/analytics');
+const cleaner = require('./utils/cleaner');
+const apikey = require('./utils/apikey');
+const { exec } = require('child_process');
+const nodemailer = require('nodemailer');
+
+const app = express();
+app.use(cors());
+app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+app.use(express.static(path.join(__dirname, 'public')));
+
+const TMP = path.join(__dirname, 'tmp');
+if (!fs.existsSync(TMP)) fs.mkdirSync(TMP);
+
+// Memory store
+let mp3Queue = [];
+let topDownloads = {};
+
+// Middleware: API Key check
+function requireApiKey(req, res, next) {
+    const key = req.headers['x-api-key'];
+    if (!key || !apikey.checkKey(key)) {
+        return res.status(403).json({ error: 'Invalid API key' });
+    }
+    next();
+}
+
+// Middleware: JWT Auth
+function requireAuth(req, res, next) {
+    const token = req.headers['authorization']?.split(' ')[1];
+    if (!token) return res.status(401).json({ error: 'No token' });
+    const decoded = jwt.verify(token);
+    if (!decoded) return res.status(401).json({ error: 'Invalid token' });
+    req.user = decoded;
+    next();
+}
+
+// Health check
+app.get('/api/health', (req, res) => {
+    res.json({ status: 'ok', time: new Date().toISOString() });
+});
+
+// Upload MP4 → Convert to MP3
+const upload = multer({ dest: TMP });
+app.post('/api/convert', requireApiKey, upload.single('video'), async (req, res) => {
+    const inputPath = req.file.path;
+    const outputName = Date.now() + '.mp3';
+    const outputPath = path.join(TMP, outputName);
+
+    exec(`ffmpeg -i "${inputPath}" -q:a 0 -map a "${outputPath}"`, async (err) => {
+        fs.unlinkSync(inputPath);
+        if (err) return res.status(500).json({ error: 'Conversion failed' });
+
+        // Log analytics
+        analytics.log({ file: outputName, timestamp: Date.now(), ip: req.ip });
+
+        // Track top downloads
+        topDownloads[outputName] = (topDownloads[outputName] || 0) + 1;
+
+        // Upload to S3
+        if (process.env.S3_BUCKET) {
+            await s3.uploadStream(fs.createReadStream(outputPath), outputName);
+        }
+
+        res.json({ file: outputName, url: `/mp3/${outputName}` });
+    });
+});
+
+// Serve MP3 files
+app.get('/mp3/:file', (req, res) => {
+    const filePath = path.join(TMP, req.params.file);
+    if (!fs.existsSync(filePath)) return res.status(404).send('Not found');
+    res.download(filePath);
+});
+
+// Top downloads
+app.get('/api/top-downloads', (req, res) => {
+    const sorted = Object.entries(topDownloads)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 10)
+        .map(([file, count]) => ({ file, count }));
+    res.json(sorted);
+});
+
+// Admin dashboard
+app.get('/api/admin/dashboard', requireAuth, (req, res) => {
+    res.json({
+        analytics: analytics.getRecent(7),
+        topDownloads,
+        queueLength: mp3Queue.length
+    });
+});
+
+// JWT login (demo)
+app.post('/api/login', (req, res) => {
+    const { username } = req.body;
+    const token = jwt.sign({ username, role: 'admin' });
+    res.json({ token });
+});
+
+// AI title summarizer
+app.post('/api/summarize', async (req, res) => {
+    const { title } = req.body;
+    const summary = await ai.summarizeTitle(title);
+    res.json({ summary });
+});
+
+// Auto-delete old MP3s every hour
+setInterval(() => {
+    cleaner.deleteOld(6 * 3600 * 1000); // 6 hours
+}, 3600000);
+
+// Weekly email stats (demo, runs every 7 days)
+if (process.env.SMTP_HOST) {
+    setInterval(async () => {
+        let transporter = nodemailer.createTransport({
+            host: process.env.SMTP_HOST,
+            port: process.env.SMTP_PORT,
+            secure: false,
+            auth: {
+                user: process.env.SMTP_USER,
+                pass: process.env.SMTP_PASS
+            }
+        });
+
+        await transporter.sendMail({
+            from: process.env.EMAIL_FROM,
+            to: process.env.EMAIL_TO,
+            subject: 'Weekly MP3 Stats',
+            text: JSON.stringify({
+                analytics: analytics.getRecent(7),
+                topDownloads
+            }, null, 2)
+        });
+    }, 7 * 24 * 3600 * 1000);
+}
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
